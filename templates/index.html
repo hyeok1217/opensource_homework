@@ -13,7 +13,7 @@
 </head>
 <body>
     <div class="container">
-        <h2>🐶 반려견 품종 분류기(v2.1 업데이트 적용)(무중단 테스트 완료)</h2>
+        <h2>🐶 반려견 품종 분류기 (v2.0 - MobileNetV3-Small)</h2>
         <p>강아지 사진을 업로드해보세요.</p>
         <input type="file" id="imageInput" accept="image/*" onchange="previewImage()">
         <br>
@@ -50,15 +50,11 @@
             const response = await fetch('/predict', { method: 'POST', body: formData });
             const data = await response.json();
 
-            document.getElementById('resultText').innerText = `품종: ${data.breed} (정확도: ${data.confidence})`;
-            
-            // MLOps 과제 어필 포인트
+            document.getElementById('resultText').innerText = `[${data.version}] 품종: ${data.breed} (정확도: ${data.confidence})`;
             if (data.needs_retraining) {
-                document.getElementById('warningText').innerText = "⚠️ 정확도가 낮습니다. 이 데이터는 MLOps 파이프라인의 재학습 데이터셋으로 자동 추가됩니다.";
+                document.getElementById('warningText').innerText = "⚠️ 정확도가 낮습니다. 재학습 데이터셋으로 자동 추가됩니다.";
             }
         }
     </script>
 </body>
-</html>.      
-
-
+</html>
