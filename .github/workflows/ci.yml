@@ -9,178 +9,59 @@ jobs:
   docker-build-push:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+      - uses: docker/build-push-action@v5
         with:
           context: .
           push: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/face-estimate:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   deploy:
     needs: docker-build-push
     runs-on: self-hosted
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Pull newest image
         run: docker pull ${{ secrets.DOCKERHUB_USERNAME }}/face-estimate:latest
-
-      - name: Blue-Green Zero-Downtime Deploy & API Verification
+      - name: Ensure baseline service
+        run: bash scripts/deploy.sh baseline "${{ secrets.DOCKERHUB_USERNAME }}/face-estimate:latest" "${{ github.sha }}"
+      - name: Start zero-downtime monitor
         run: |
-          set -e
-          IMAGE="${{ secrets.DOCKERHUB_USERNAME }}/face-estimate:latest"
-          CONF_DIR="$HOME/dog-proxy"
-          mkdir -p "$CONF_DIR"
-          docker network create dog-net 2>/dev/null || true
-
-          if docker ps --format '{{.Names}}' | grep -q '^dog-blue$'; then
-            PREV="dog-blue"
-            NEXT="dog-green"
-            NEXT_PORT=8002
-          else
-            PREV="dog-green"
-            NEXT="dog-blue"
-            NEXT_PORT=8001
-          fi
-
-          # 1. 새 컨테이너를 반대편 슬롯에 기동
-          docker rm -f "$NEXT" 2>/dev/null || true
-          docker run -d --name "$NEXT" --network dog-net -p "$NEXT_PORT:8000" "$IMAGE"
-
-          # 2. 새 컨테이너 부팅 완료(HTTP 200) 대기
-          HEALTHY=0
-          for i in $(seq 1 90); do
-            if curl -sf "http://127.0.0.1:$NEXT_PORT/" >/dev/null; then
-              echo "$NEXT is healthy! (${i}s)"
-              HEALTHY=1
-              break
-            fi
-            sleep 1
+          rm -rf deploy-evidence && mkdir -p deploy-evidence
+          echo "before" > deploy-evidence/phase.txt
+          env -u RUNNER_TRACKING_ID nohup python3 scripts/monitor.py </dev/null >deploy-evidence/monitor.err 2>&1 &
+          echo $! > deploy-evidence/monitor.pid
+          for i in $(seq 1 20); do
+            [ -f deploy-evidence/records.jsonl ] && [ "$(wc -l < deploy-evidence/records.jsonl)" -ge 1 ] && break
+            sleep 0.5
           done
-          if [ "$HEALTHY" -ne 1 ]; then
-            echo "ERROR: $NEXT failed health check"
-            docker logs "$NEXT" || true
-            exit 1
+      - name: Deploy new container (Blue-Green)
+        id: deploy_app
+        run: bash scripts/deploy.sh deploy "${{ secrets.DOCKERHUB_USERNAME }}/face-estimate:latest" "${{ github.sha }}"
+      - name: Stop monitor and collect summary
+        if: always()
+        env:
+          DEPLOY_OUTCOME: ${{ steps.deploy_app.outcome }}
+        run: |
+          if [ -f deploy-evidence/monitor.pid ]; then
+            PID=$(cat deploy-evidence/monitor.pid)
+            kill -TERM "$PID" 2>/dev/null || true
+            for i in $(seq 1 20); do
+              kill -0 "$PID" 2>/dev/null || break
+              sleep 0.5
+            done
           fi
-
-          # 최초 실행 시 프록시가 없으면 먼저 기동
-          if ! docker ps --format '{{.Names}}' | grep -q '^dog-proxy$'; then
-            printf 'server {\n    listen 80;\n    client_max_body_size 20M;\n    location / {\n        proxy_pass http://%s:8000;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n' "$NEXT" > "$CONF_DIR/default.conf"
-            docker rm -f dog-proxy 2>/dev/null || true
-            docker run -d --name dog-proxy --network dog-net -p 8000:80 \
-              -v "$CONF_DIR:/etc/nginx/conf.d" nginx:alpine
-            sleep 2
-          fi
-
-          # 3. 배포 전/중/후 실제 /predict API 연속 요청 모니터 (백그라운드 실행)
-          python3 - <<'PY_EOF' &
-          import json, time, urllib.request
-          from datetime import datetime, timezone, timedelta
-
-          KST = timezone(timedelta(hours=9))
-          url = "http://127.0.0.1:8000/predict"
-          boundary = "----WebKitFormBoundaryDogTest1234"
-          with open("sample_dog.jpg", "rb") as f:
-              img_bytes = f.read()
-
-          body = (
-              f"--{boundary}\r\n"
-              f'Content-Disposition: form-data; name="file"; filename="sample_dog.jpg"\r\n'
-              f"Content-Type: image/jpeg\r\n\r\n"
-          ).encode("utf-8") + img_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-
-          def send_one(idx):
-              t0 = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
-              try:
-                  req = urllib.request.Request(
-                      url,
-                      data=body,
-                      headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-                      method="POST",
-                  )
-                  with urllib.request.urlopen(req, timeout=5) as resp:
-                      code = resp.getcode()
-                      data = json.loads(resp.read().decode("utf-8"))
-                      ver = data.get("version", "unknown")
-                      breed = data.get("breed", "")
-                      conf = data.get("confidence", "")
-                      print(f"[Req #{idx:02d}] {t0} | HTTP {code} | version={ver} | {breed} ({conf})", flush=True)
-                      return {"idx": idx, "time": t0, "code": code, "ok": code == 200, "version": ver, "detail": f"{breed} ({conf})"}
-              except Exception as e:
-                  print(f"[Req #{idx:02d}] {t0} | ERROR: {e}", flush=True)
-                  return {"idx": idx, "time": t0, "code": 0, "ok": False, "version": "ERR", "detail": str(e)}
-
-          records = []
-          for i in range(1, 51):
-              records.append(send_one(i))
-              time.sleep(1.0)
-
-          with open("/tmp/zd_records.json", "w") as out:
-              json.dump(records, out)
-          PY_EOF
-          MON_PID=$!
-
-          # Before 5초 대기 후 Nginx를 새 컨테이너($NEXT)로 무중단 전환
-          sleep 6
-          printf 'server {\n    listen 80;\n    client_max_body_size 20M;\n    location / {\n        proxy_pass http://%s:8000;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n' "$NEXT" > "$CONF_DIR/default.conf"
-          docker exec dog-proxy nginx -s reload
-          echo "Reloaded Nginx -> $NEXT"
-
-          sleep 3
-          docker rm -f "$PREV" 2>/dev/null || true
-
-          wait $MON_PID
-
-          # 4. GitHub Actions Summary에 배포 전/중/후 결과 표 작성
-          python3 - <<'SUM_EOF'
-          import json, os
-
-          with open("/tmp/zd_records.json") as f:
-              recs = json.load(f)
-
-          before = recs[0:5]
-          during = recs[5:20]
-          after = recs[20:50]
-
-          def summarize(group):
-              ok_cnt = sum(1 for r in group if r["ok"])
-              rep = group[len(group)//2]
-              vers = []
-              for r in group:
-                  if r["version"] not in vers and r["version"] != "ERR":
-                      vers.append(r["version"])
-              ver_str = " -> ".join(vers) if vers else "N/A"
-              return ok_cnt, len(group), rep, ver_str
-
-          b_ok, b_tot, b_rep, b_ver = summarize(before)
-          d_ok, d_tot, d_rep, d_ver = summarize(during)
-          a_ok, a_tot, a_rep, a_ver = summarize(after)
-          total_ok = b_ok + d_ok + a_ok
-          total_all = b_tot + d_tot + a_tot
-
-          summary_path = os.getenv("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a") as sf:
-                  sf.write("### Dog Breed Classifier Zero-Downtime Deployment Verification\n\n")
-                  sf.write(f"- **Target URL:** `http://127.0.0.1:8000/predict`\n")
-                  sf.write(f"- **Total Requests:** `{total_ok}/{total_all}` succeeded (Zero Downtime Verified)\n")
-                  sf.write(f"- **Version Transition:** `{b_ver}` -> `{a_ver}`\n\n")
-                  sf.write("| Stage | Requests (ok/total) | Representative Request | KST Time | HTTP | Analysis | Response Version | Result |\n")
-                  sf.write("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
-                  sf.write(f"| **Before** | {b_ok}/{b_tot} | `#{b_rep['idx']}` ({b_rep['detail']}) | {b_rep['time']} | {b_rep['code']} | {b_rep['ok']} | `version={b_ver}` | Service Stable (OK) |\n")
-                  sf.write(f"| **During** | {d_ok}/{d_tot} | `#{d_rep['idx']}` ({d_rep['detail']}) | {d_rep['time']} | {d_rep['code']} | {d_rep['ok']} | `version={d_ver}` | Zero Downtime Verified |\n")
-                  sf.write(f"| **After** | {a_ok}/{a_tot} | `#{a_rep['idx']}` ({a_rep['detail']}) | {a_rep['time']} | {a_rep['code']} | {a_rep['ok']} | `version={a_ver}` | Updated & Verified |\n")
-          SUM_EOF
+          python3 scripts/summarize.py
+      - name: Upload deploy evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-evidence-log
+          path: deploy-evidence/zero-downtime-log.txt
