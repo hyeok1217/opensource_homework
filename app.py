@@ -6,12 +6,12 @@ import torch
 from torchvision import models
 
 DEPLOY_VERSION = os.getenv("DEPLOY_VERSION", "local")
-MODEL_NAME = "MobileNetV3-Small"
+MODEL_NAME = "MobileNetV3-Large"
 app = FastAPI()
 templates = Jinja2Templates(directory="templates")
 
-weights = models.MobileNet_V3_Small_Weights.DEFAULT
-model = models.mobilenet_v3_small(weights=weights)
+weights = models.MobileNet_V3_Large_Weights.DEFAULT
+model = models.mobilenet_v3_large(weights=weights)
 model.eval()
 preprocess = weights.transforms()
 
